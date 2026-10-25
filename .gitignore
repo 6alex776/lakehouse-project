@@ -1,0 +1,55 @@
+# ==================== 敏感配置（切勿提交） ====================
+# 本地存放 Alpaca 等凭据，请通过环境变量注入，不要入库
+application-dev.yml
+.env
+.env.*
+*.local.yml
+
+# ==================== Python ====================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.ipynb_checkpoints/
+*.egg-info/
+
+# ==================== 大数据 / 生成产物 ====================
+# 原始与导出的行情 CSV 体积过大（百 MB 级），不入库
+data/staging/*.csv
+data/staging/ads_market_csv/
+data/staging/**/_SUCCESS
+data/staging/**/*.crc
+# Iceberg 本地仓库目录（实际数据在 MinIO）
+warehouse/
+
+# ==================== Java / Maven ====================
+target/
+build/
+*.class
+*.jar
+*.war
+# 后续下载的 Flink Connector 等 JAR 属于运行时依赖，不入库
+flink/lib/
+
+# ==================== IDE ====================
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+# ==================== 日志 / 临时文件 ====================
+*.log
+logs/
+log/
+*.tmp
+*.bak
+*.orig
+
+# ==================== 操作系统 ====================
+.DS_Store
+Thumbs.db
+desktop.ini

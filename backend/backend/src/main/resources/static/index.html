@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>金融大盘数据看板</title>
+    <!-- 引入 ECharts -->
+    <script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js"></script>
+    <style>
+        body { margin: 0; padding: 20px; background-color: #f5f7fa; font-family: 'Microsoft YaHei', sans-serif; }
+        .header { text-align: center; margin-bottom: 20px; color: #333; }
+        #main { width: 90%; height: 600px; margin: 0 auto; background: #fff; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); padding: 20px; }
+    </style>
+</head>
+<body>
+<div class="header">
+    <h2>全市场涨跌情绪晴雨表</h2>
+    <p>数据来源：Iceberg 湖仓一体数据底座</p>
+</div>
+<!-- ECharts 容器 -->
+<div id="main"></div>
+
+<script type="text/javascript">
+    // 初始化 ECharts 实例
+    var myChart = echarts.init(document.getElementById('main'));
+
+    // 显示加载动画
+    myChart.showLoading();
+
+    // 请求后端的 API (注意这里的端口是 8081)
+    fetch('http://localhost:8081/api/market/trend')
+        .then(response => response.json())
+        .then(data => {
+            myChart.hideLoading();
+
+            // 因为后端是按日期倒序拿的最后10天，前端画图需要从左到右，所以反转一下数组
+            data.reverse();
+
+            // 提取 X 轴数据（日期）
+            let dates = data.map(item => item.tradeDate);
+            // 提取 Y 轴数据（上涨家数、下跌家数）
+            let upStocks = data.map(item => item.upStocks);
+            let downStocks = data.map(item => item.downStocks);
+
+            // 配置 ECharts 图表
+            var option = {
+                tooltip: {
+                    trigger: 'axis',
+                    axisPointer: { type: 'shadow' }
+                },
+                legend: {
+                    data: ['上涨家数', '下跌家数'],
+                    top: 10
+                },
+                grid: {
+                    left: '3%',
+                    right: '4%',
+                    bottom: '3%',
+                    containLabel: true
+                },
+                xAxis: {
+                    type: 'category',
+                    data: dates,
+                    axisLabel: { rotate: 45 } // 日期倾斜显示防止重叠
+                },
+                yAxis: {
+                    type: 'value',
+                    name: '股票数量 (家)'
+                },
+                series: [
+                    {
+                        name: '上涨家数',
+                        type: 'bar',
+                        data: upStocks,
+                        itemStyle: { color: '#ef232a' } // A股红涨
+                    },
+                    {
+                        name: '下跌家数',
+                        type: 'bar',
+                        data: downStocks,
+                        itemStyle: { color: '#14b143' } // A股绿跌
+                    }
+                ]
+            };
+
+            // 渲染图表
+            myChart.setOption(option);
+        })
+        .catch(error => {
+            myChart.hideLoading();
+            console.error('获取数据失败:', error);
+            alert('获取数据失败，请检查后端是否启动，或按 F12 查看控制台报错');
+        });
+</script>
+</body>
+</html>
