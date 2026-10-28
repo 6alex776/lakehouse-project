@@ -4,13 +4,27 @@
 
 > 本文档只记录**已实际验证**的状态；未验证部分单独列出，避免把“计划”当成“已完成”。
 
-## 1. 目标链路
+## 1. 目标链路（方案 B：精简主干 + AI 扩展）
 
 ```
-Alpaca WebSocket → Python → Kafka → Flink → Iceberg/MinIO
-                                              ↓
-                              Spark SQL 分析 → Doris → Spring Boot API → Vue/ECharts
+Alpaca ─→ Kafka ─→ Flink ─→ Iceberg(MinIO)
+                     │            │
+                     └→ ADS 指标(PostgreSQL)  └→ Spark 按需批处理
+                                │
+                     Spring Boot API ─→ Vue + ECharts
+                                │
+                     ai-service (FastAPI + Ollama)
 ```
+
+### 1.1 选型结论
+
+| 决策 | 结论 | 原因 |
+| --- | --- | --- |
+| 分析引擎 | Spark **按需执行**，不常驻 | 已有容器与配置；承担历史回填、每日重算、指标回测 |
+| 服务层 | PostgreSQL 存 ADS 指标 | 数据量为每天千行级，查询毫秒级，运维成本最低 |
+| Doris | **延后**，只写进“扩展设计” | FE+BE 需常驻且内存占用高，当前量级体现不出并发优势 |
+| 实时计算 | Flink 负责清洗、窗口聚合、写湖 | 是项目的核心亮点，工作量应集中在这里 |
+| AI | 独立 `ai-service`，不进流式链路 | 指标由代码计算，LLM 只做解释，保证结果可复现 |
 
 ## 2. 技术栈与运行环境
 
@@ -23,8 +37,9 @@ Alpaca WebSocket → Python → Kafka → Flink → Iceberg/MinIO
 | Spark | `marcionicolau/spark-iceberg:latest` |
 | Iceberg Catalog | `apache/iceberg-rest-fixture`（REST） |
 | 对象存储 | MinIO |
-| 数据库 | PostgreSQL 15（运行中）；MySQL 8.0（容器已停止） |
-| 待接入 | Apache Doris、Vue + ECharts |
+| 数据库 | PostgreSQL 15（运行中，库 `lakehouse_demo`，ADS 服务层）；MySQL 8.0（容器已停止） |
+| 待接入 | Vue + ECharts、本地 AI 服务（FastAPI + Ollama） |
+| 已延后 | Apache Doris（仅作为论文的扩展设计，暂不部署） |
 | 本机工具 | Maven 3.9.10、JDK 24（仅用于本地构建，Flink 运行时为 Java 17） |
 
 ## 3. 当前状态
@@ -32,29 +47,37 @@ Alpaca WebSocket → Python → Kafka → Flink → Iceberg/MinIO
 ### 3.1 已验证
 
 - Alpaca WebSocket 连接与认证成功。
-- 测试模式订阅 `FAKEPACA` 可产生消息；真实模式可成功订阅 `AAPL`、`MSFT`、`NVDA`、`SPY`。
-- Kafka 主题 `stock-quotes` 存在，3 个分区，当前共 16 条消息（分区 0/1/2 = 7/4/5），内容均为 `mode=test` 的测试数据。
+- 测试模式订阅 `FAKEPACA` 可产生消息；真实模式已成功订阅 12 只标的（5 只 ETF + 7 只个股）并写入真实成交数据。
+- Kafka 主题 `stock-quotes` 存在，3 个分区；早期 16 条为测试数据，阶段 1 起已写入真实成交消息。
+- 消息以 `symbol` 为 key，实测同一标的分区固定（META/AAPL/MSFT → 0，NVDA/SPY → 2）。
 - Flink 集群正常：REST 返回 1 个 TaskManager、2 个 slots、当前 0 个作业。
 - Flink 容器内可解析 `kafka` 主机并连通 `kafka:29092`（TCP 通）。
 - MinIO、Iceberg REST、Spark-Iceberg、PostgreSQL 容器均在运行。
+- Flink 已挂载 Kafka Connector `3.4.0-1.20`（JM 与 TM 均已确认），冒烟作业 `kafka-to-console-smoke` 提交后处于 RUNNING。
+- 已实现 1 分钟 OHLC 窗口聚合（事件时间 + 5 秒水位线 + checkpoint）。bounded 回放结果与独立 Python 重算完全一致（AAPL 15:06 窗口：count 12 / volume 792 / O 347.415 / H 347.45 / L 347.38 / C 347.405）；连续模式在 10-28 15:01–15:02（UTC）产出 8 只标的窗口。
+- 故障恢复已验证：重启 TaskManager 后作业从 `chk-4` 恢复（`restored=1`、`failed=0`），同一 job id 保持 RUNNING；恢复后 15:13–15:14（UTC）窗口继续产出。
+- Iceberg 环境就绪：Flink 挂载 `iceberg-flink-runtime-1.20-1.10.0`、`iceberg-aws-bundle-1.10.0` 与 Hadoop client 3.3.6；REST catalog 元数据持久化到命名卷 `rest_catalog`；已建 `lake.ods/dwd/dws/ads` 四个命名空间。
+- 跨引擎验证通过：Flink 写入 `lake.ods.smoke_events`（job FINISHED），Spark 通过 `lake`（REST catalog）读到写入的两行；旧 `demo.ods.ods_stock_daily` 仍可读。
+- PostgreSQL 已创建 `lakehouse_demo` 库，`ads_market_daily_summary` 表结构与 80 行数据已从旧库迁移并核对一致。
+- PostgreSQL 已并入 compose，数据存放在命名卷 `lakehouse-project_pg_data`；容器重建后验证数据仍完整。
 
 ### 3.2 未验证 / 待完成
 
-- **真实行情是否持续写入 Kafka**：最近一次测试时美股休市，需要在交易时段复验。
-- **Flink 无法消费 Kafka**：镜像 `/opt/flink/lib` 中**没有 Kafka Connector**，也没有 Iceberg Connector，仅有 `cep / files / csv / json / scala / table-*`。
-- **没有任何 Flink 作业**（`jobs/` 下只有 `shell.md`），Kafka → Flink → 控制台链路尚未跑通。
-- Kafka → Flink → Iceberg 写入链路未开始。
-- Doris 未部署。
+- **断线重连待实测**：采集脚本已加入指数退避重连（5s → 60s），尚未在真实断线场景下验证。
+- **写入 Iceberg 的作业尚未接通**：catalog 与跨引擎读写已就绪，阶段 3 的 OHLC 作业目前仍输出到控制台。
+- Doris 未部署（按方案 B 延后，不阻塞主线）。
 - 消息 Schema 尚未统一：Kafka 中同时存在简化测试消息和采集程序的包装消息（见第 5 节）。
-- 后端仅是骨架：`/api/market/trend` 走 MyBatis-Plus 查询 PostgreSQL；`shell.md` 中的 DWD/DWS 表与 CSV 导出流程**未复验**。
+- 后端仅是骨架：`/api/market/trend` 走 MyBatis-Plus 查询 PostgreSQL 的 `lakehouse_demo` 库；`shell.md` 中的 DWD/DWS 表与 CSV 导出流程**未复验**。
 
 ### 3.3 已知问题
 
 1. **明文凭据**：根目录 `application-dev.yml` 存放了 Alpaca Key/Secret，已被 `.gitignore` 排除，但仍建议改为环境变量并在 Alpaca 后台轮换。
-2. **端口冲突**：Spring Boot `server.port=8081`，而宿主机 8081 已被 Flink JobManager 占用。
-3. **文档不一致**：`jobs/shell.md` 让访问 `http://localhost:8080`，但 8080 已被 `spark-iceberg` 占用，且后端实际配置为 8081。
-4. **后端数据源名不副实**：`application.properties` 使用 `jdbc:postgresql://localhost:5432/mysql_demo`（PostgreSQL 上的 `mysql_demo` 库），而 `mysql-demo` 容器处于停止状态。
+2. **端口冲突（已解决）**：后端已从 8081 改为 8082，8081 留给 Flink JobManager。
+3. **文档不一致**：`jobs/shell.md` 让访问 `http://localhost:8080`，但 8080 已被 `spark-iceberg` 占用，且后端实际配置为 8082。
+4. **后端数据源（已修正）**：已切换到 PostgreSQL 的 `lakehouse_demo` 库，表结构与 80 行数据已迁移；旧库 `mysql_demo` 已删除，备份见 `data/backup/mysql_demo_20261027.sql`。
 5. **无版本控制**：项目根目录尚未初始化 git；`docker-compose.yml.bak` 是加入 Flink 之前的旧版，与当前配置不同步。
+6. **PostgreSQL 已并入 compose（已解决）**：`postgres` 服务使用外部命名卷 `lakehouse-project_pg_data`，数据已从匿名卷迁移并验证。新机器首次部署需先执行 `docker volume create lakehouse-project_pg_data`。
+7. **Spark 镜像 Hadoop 版本混搭**：`hadoop-client-api 3.4.1` 与 `hadoop-aws 3.3.6` 并存，s3a 的时间参数若走 3.4 默认值（`60s`/`24h`）会被 3.3 的 `getLong` 解析失败；已在 `spark-defaults.conf` 显式补齐数值配置。
 
 ## 4. 目录结构
 
@@ -62,16 +85,21 @@ Alpaca WebSocket → Python → Kafka → Flink → Iceberg/MinIO
 lakehouse-project/
 ├─ docker-compose.yml          # Kafka / Flink / Spark-Iceberg / Iceberg REST / MinIO
 ├─ spark-defaults.conf         # Spark + Iceberg catalog 配置
-├─ application-dev.yml         # 本地凭据（敏感，不入库）
+├─ application-dev.yml         # 本地凭据（敏感，不入库；阶段 0 计划移除）
 ├─ ingestion/
 │  └─ alpaca/
 │     ├─ alpaca_to_kafka.py    # Alpaca → Kafka 采集脚本（支持 test / real）
 │     └─ test_real_market.py   # 只打印行情、不写 Kafka 的调试脚本
-├─ jobs/                       # Flink 作业目录（目前仅有 shell.md 启动说明）
-├─ sql/                        # 分析 SQL（待补充）
+├─ flink/lib/                  # Kafka / Iceberg / AWS / Hadoop 依赖 JAR（不入库）
+├─ flink/checkpoints/          # Flink checkpoint 运行时数据（不入库）
+├─ jobs/                       # Flink SQL 作业与 catalog 初始化脚本
+├─ sql/                        # 分析 SQL、Iceberg 表 DDL（待补充）
 ├─ data/staging/               # 原始 CSV 与 Spark 导出结果（体积大，不入库）
+├─ data/backup/                # 数据库 pg_dump 备份（不入库）
 ├─ warehouse/                  # Iceberg 本地目录（当前为空，数据在 MinIO）
-└─ backend/backend/            # Spring Boot 骨架（Maven，含静态 index.html）
+├─ backend/backend/            # Spring Boot 骨架（Maven，含静态 index.html）
+├─ frontend/                   # 计划：Vue + ECharts 前端
+└─ ai-service/                 # 计划：FastAPI + Ollama 本地分析服务
 ```
 
 ## 5. 消息格式现状
@@ -93,6 +121,24 @@ Kafka 主题 `stock-quotes` 中采集程序写入的消息为包装结构，`dat
 - `event_type` / `data.T`：`t` 成交、`q` 报价、`b` 分钟 K 线。
 - 主题中还存在早期的简化测试消息 `{"symbol","price","volume","timestamp"}`，下游作业不能假设字段完全一致。
 
+### 5.1 标的数据范围（目标，尚未实施）
+
+- **指数用 ETF 代理**（Alpaca 的 IEX 流不能直接订阅指数）：
+
+  | 展示对象 | 标的 |
+  | --- | --- |
+  | 标普 500 | `SPY` |
+  | 纳斯达克 100 | `QQQ` |
+  | 纳斯达克综合 | `ONEQ` |
+  | 道琼斯 | `DIA` |
+  | 罗素 2000 | `IWM` |
+
+- 自选池规划 12–15 只，由采集脚本的 `REAL_SYMBOLS` 配置，加标的只改配置，不改表结构。
+- **只订阅 `trades` + `bars`，不订阅 `quotes`**：quotes 事件量过大，十几只标的会压满单机 Kafka/Flink。
+- Kafka 发送以 `symbol` 作为消息 key，保证同一标的有序、便于按标的回放。
+- 页面采用自选列表（watchlist）：列表可切换标的，图表最多同时对比 4 条曲线。
+- 基金数据不在 Alpaca 覆盖范围（只有美股与 ETF），如需国内基金净值，另接 akshare 批量导入。
+
 ## 6. 服务与端口
 
 | 服务 | 宿主机地址 | 容器内地址 |
@@ -104,6 +150,7 @@ Kafka 主题 `stock-quotes` 中采集程序写入的消息为包装结构，`dat
 | Iceberg REST | http://localhost:8181 | `rest:8181` |
 | MinIO API / Console | http://localhost:9000 / http://localhost:9001 | `minio:9000` |
 | PostgreSQL | `localhost:5432` | `postgres-demo:5432` |
+| 后端 API | `localhost:8082` | — |
 
 Docker 网络名：`lakehouse-project_lakehouse`。**容器间通信必须用服务名**（如 `kafka:29092`），不能用 `localhost`。
 
@@ -112,6 +159,8 @@ Docker 网络名：`lakehouse-project_lakehouse`。**容器间通信必须用服
 ```powershell
 # 启动基础设施（Spark / Iceberg / MinIO / Kafka / Flink / PostgreSQL）
 cd E:\lakehouse-project
+# 首次在新机器部署时先创建外部数据卷，否则 compose 会报错
+docker volume create lakehouse-project_pg_data
 docker compose up -d
 docker ps
 
@@ -121,16 +170,22 @@ docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:90
 docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic stock-quotes --from-beginning --max-messages 3
 
 # Flink
+# 阶段 2：先下载 Kafka Connector（顺序不能反，文件不存在时 compose 会把挂载点建成空目录）
+New-Item -ItemType Directory -Force E:\lakehouse-project\flink\lib | Out-Null
+Invoke-WebRequest -Uri "https://repo1.maven.org/maven2/org/apache/flink/flink-sql-connector-kafka/3.4.0-1.20/flink-sql-connector-kafka-3.4.0-1.20.jar" -OutFile "E:\lakehouse-project\flink\lib\flink-sql-connector-kafka-3.4.0-1.20.jar"
 docker exec flink-jobmanager curl -s http://jobmanager:8081/overview
 docker exec flink-jobmanager /opt/flink/bin/sql-client.sh
 docker logs -f --tail 100 flink-taskmanager
+
+# Spark：demo=旧 hadoop catalog，lake=新 REST catalog（Flink 写入的表）
+docker exec spark-iceberg spark-sql -e "SHOW TABLES IN demo.ods; SHOW TABLES IN lake.ods;"
 
 # 采集脚本（先在当前终端设置环境变量）
 $env:APCA_API_KEY_ID="<your key>"
 $env:APCA_API_SECRET_KEY="<your secret>"
 C:\Users\29390\anaconda3\python.exe E:\lakehouse-project\ingestion\alpaca\alpaca_to_kafka.py
 
-# 本地启动后端（注意 8081 端口冲突）
+# 本地启动后端（8082，8081 留给 Flink）
 cd E:\lakehouse-project\backend\backend
 mvn spring-boot:run
 ```
@@ -141,14 +196,24 @@ mvn spring-boot:run
 - 凭据只放本地环境变量或 `.env`（已被 `.gitignore` 忽略），**不要写进代码或提交到仓库**。
 - MinIO / PostgreSQL 当前使用演示级默认口令，仅限本机开发环境。
 
-## 9. 阶段路线图
+## 9. 阶段路线图（方案 B）
 
-| 阶段 | 目标 | 状态 |
-| --- | --- | --- |
-| 一 | Alpaca → Python → Kafka → Flink → 控制台 | Kafka 段可用；Flink 缺 Connector、无作业，进行中 |
-| 二 | Kafka → Flink → Iceberg/MinIO → Spark SQL 查询 | 未开始 |
-| 三 | 离线处理与历史数据，按查询需求接入 Doris | 未开始 |
-| 四 | Spring Boot API → Vue/ECharts 展示 | 仅有骨架，未开始 |
+| 阶段 | 内容 | 主要产出 | 状态 / 成功标志 |
+| --- | --- | --- | --- |
+| 0 | 工程与安全基线 | 初始化 git；凭据改环境变量；后端端口改 8082 | ✅ 已通过（git 初始化与凭据清理由你完成） |
+| 1 | 采集侧改造 | `REAL_SYMBOLS` 扩到 12 只（含 SPY/QQQ/ONEQ/DIA/IWM）；去掉 quotes；按 symbol 发 key | ✅ 已通过：真实行情入 Kafka，同标的分区固定 |
+| 2 | Flink 打通消费 | 挂载 `flink-sql-connector-kafka-3.4.0-1.20.jar`；`jobs/kafka_console_test.sql`（raw → print） | ✅ 已提交并 RUNNING（print 输出待日志确认） |
+| 3 | 实时计算 | 解析清洗、事件时间 + 水位线、1 分钟 OHLC、checkpoint | ✅ 全部通过：聚合正确、连续输出、chk-4 故障恢复、恢复后继续产出 |
+| 4 | 落湖与按需批处理 | Flink → Iceberg（ODS/DWD/DWS）；Spark 按需回填、重算、回测 | 环境就绪 ✅（catalog + 跨引擎读写）；写入作业待接 |
+| 5 | 指标计算与 ADS | 涨跌幅、MA5/20、RSI、MACD、波动率、最大回撤、Sharpe 落 PostgreSQL | 抽样与手工公式核对一致 |
+| 6 | 后端 API | 自选列表、趋势（最多 4 个 symbol）、指标、AI 分析接口 | `curl` 返回稳定 JSON；超过 4 个 symbol 明确报错 |
+| 7 | 前端 | Vue + ECharts：watchlist 切换、4 条曲线对比、指标卡片 | 切换标的图表正确刷新；无控制台报错 |
+| 8 | 本地 AI | FastAPI + Ollama，只读 ADS 指标，输出中文解读 | 同输入结果可复现；数字与 ADS 表完全一致 |
+| 9 | 可选扩展 | Doris 接 ADS、akshare 基金数据、SSE 推送、Airflow 调度 | 按论文需要选 1–2 项 |
+
+**最小可交付版本**（时间紧时保底）：阶段 1 → 2 → 3（仅用 `bars`）→ 4 → 5 → 6 → 7 → 8 的最小版；阶段 9 全部作为“扩展设计”写入论文。
+
+**当前进度**：基础设施与测试采集已验证；阶段 0 已完成后端端口改 8082、PostgreSQL 新库 `lakehouse_demo` 建库与数据迁移、PostgreSQL 并入 compose 并迁移到命名卷，git 初始化与凭据治理仍未做；阶段 1 脚本改造未做，阶段 2 起均未开始。
 
 ## 10. 操作约定
 
@@ -156,3 +221,5 @@ mvn spring-boot:run
 - 不覆盖已有采集脚本、配置、历史数据；改动前先备份并说明影响范围。
 - 镜像内不保证包含所需 Connector / 驱动，使用前先用 `ls` 确认。
 - 不要假设容器之间可用 `localhost` 通信。
+- 指标计算必须由确定性代码完成并落表，AI 只负责解释；AI 输出固定附带“不构成投资建议”声明。
+- 实时链路验证需同时满足两个条件：**美股常规交易时段（9:30–16:00 ET，约北京 21:30–次日 04:00）** 且 **采集脚本正在运行**。缺任一条件都不会有新消息，不要据此判断链路故障。

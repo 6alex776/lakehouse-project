@@ -13,6 +13,8 @@ services:
     volumes:
       - ./data/staging:/home/iceberg/staging
       - ./warehouse:/home/iceberg/warehouse
+      # 用仓库根目录的配置覆盖镜像内配置（两者内容原本一致）
+      - ./spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
     environment:
       - AWS_ACCESS_KEY_ID=admin
       - AWS_SECRET_ACCESS_KEY=password
@@ -37,6 +39,13 @@ services:
       - CATALOG_WAREHOUSE=s3://warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
       - CATALOG_S3_ENDPOINT=http://minio:9000
+      # SQLite 目录放在 /data，并挂卷持久化；容器重启不丢表元数据
+      - CATALOG_URI=jdbc:sqlite:/data/iceberg_catalog.db
+      # MinIO 必须用 path-style，否则会用 warehouse.minio 这类虚拟主机名导致连接失败
+      # 映射规则：单下划线 -> 点，双下划线 -> 连字符
+      - CATALOG_S3_PATH__STYLE__ACCESS=true
+    volumes:
+      - rest_catalog:/data
 
   minio:
     image: swr.cn-north-4.myhuaweicloud.com/ddn-k8s/quay.io/minio/minio:latest
@@ -51,6 +60,22 @@ services:
       - "9000:9000"
       - "9001:9001"
     command: ["server", "/data", "--console-address", ":9001"]
+
+  postgres:
+    image: postgres:15
+    container_name: postgres-demo
+    restart: unless-stopped
+    networks:
+      - lakehouse
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "123456"
+      POSTGRES_DB: lakehouse_demo
+      TZ: Asia/Shanghai
+    volumes:
+      - pg_data:/var/lib/postgresql/data
 
   kafka:
     image: apache/kafka:4.1.1
@@ -86,6 +111,15 @@ services:
     environment:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
+    volumes:
+      # 只挂载单个 JAR，避免覆盖镜像自带的 /opt/flink/lib 内容
+      - ./flink/lib/flink-sql-connector-kafka-3.4.0-1.20.jar:/opt/flink/lib/flink-sql-connector-kafka-3.4.0-1.20.jar:ro
+      - ./flink/lib/iceberg-flink-runtime-1.20-1.10.0.jar:/opt/flink/lib/iceberg-flink-runtime-1.20-1.10.0.jar:ro
+      - ./flink/lib/iceberg-aws-bundle-1.10.0.jar:/opt/flink/lib/iceberg-aws-bundle-1.10.0.jar:ro
+      - ./flink/lib/hadoop-client-api-3.3.6.jar:/opt/flink/lib/hadoop-client-api-3.3.6.jar:ro
+      - ./flink/lib/hadoop-client-runtime-3.3.6.jar:/opt/flink/lib/hadoop-client-runtime-3.3.6.jar:ro
+      # checkpoint 目录：JM 与 TM 共享，便于故障恢复
+      - ./flink/checkpoints:/opt/flink/checkpoints
     networks:
       - lakehouse
     restart: unless-stopped
@@ -100,6 +134,13 @@ services:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
         taskmanager.numberOfTaskSlots: 2
+    volumes:
+      - ./flink/lib/flink-sql-connector-kafka-3.4.0-1.20.jar:/opt/flink/lib/flink-sql-connector-kafka-3.4.0-1.20.jar:ro
+      - ./flink/lib/iceberg-flink-runtime-1.20-1.10.0.jar:/opt/flink/lib/iceberg-flink-runtime-1.20-1.10.0.jar:ro
+      - ./flink/lib/iceberg-aws-bundle-1.10.0.jar:/opt/flink/lib/iceberg-aws-bundle-1.10.0.jar:ro
+      - ./flink/lib/hadoop-client-api-3.3.6.jar:/opt/flink/lib/hadoop-client-api-3.3.6.jar:ro
+      - ./flink/lib/hadoop-client-runtime-3.3.6.jar:/opt/flink/lib/hadoop-client-runtime-3.3.6.jar:ro
+      - ./flink/checkpoints:/opt/flink/checkpoints
     networks:
       - lakehouse
     restart: unless-stopped
@@ -110,3 +151,8 @@ networks:
 
 volumes:
   kafka_data:
+  rest_catalog:
+  pg_data:
+    # 已存在的数据卷，声明为 external，防止 compose down -v 误删数据
+    external: true
+    name: lakehouse-project_pg_data

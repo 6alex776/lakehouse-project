@@ -20,6 +20,8 @@ env/
 # 原始与导出的行情 CSV 体积过大（百 MB 级），不入库
 data/staging/*.csv
 data/staging/ads_market_csv/
+# 数据库备份（pg_dump 输出），不入库
+data/backup/
 data/staging/**/_SUCCESS
 data/staging/**/*.crc
 # Iceberg 本地仓库目录（实际数据在 MinIO）
@@ -33,6 +35,8 @@ build/
 *.war
 # 后续下载的 Flink Connector 等 JAR 属于运行时依赖，不入库
 flink/lib/
+# Flink checkpoint 运行时数据，不入库
+flink/checkpoints/
 
 # ==================== IDE ====================
 .idea/
