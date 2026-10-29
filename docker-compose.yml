@@ -111,7 +111,14 @@ services:
     environment:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
+        s3.endpoint: http://minio:9000
+        s3.path.style.access: true
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
     volumes:
+      # S3 文件系统插件，用于把 checkpoint 写到 MinIO
+      - ./flink/plugins/s3-fs-hadoop:/opt/flink/plugins/s3-fs-hadoop:ro
       # 只挂载单个 JAR，避免覆盖镜像自带的 /opt/flink/lib 内容
       - ./flink/lib/flink-sql-connector-kafka-3.4.0-1.20.jar:/opt/flink/lib/flink-sql-connector-kafka-3.4.0-1.20.jar:ro
       - ./flink/lib/iceberg-flink-runtime-1.20-1.10.0.jar:/opt/flink/lib/iceberg-flink-runtime-1.20-1.10.0.jar:ro
@@ -134,7 +141,13 @@ services:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
         taskmanager.numberOfTaskSlots: 2
+        s3.endpoint: http://minio:9000
+        s3.path.style.access: true
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
     volumes:
+      - ./flink/plugins/s3-fs-hadoop:/opt/flink/plugins/s3-fs-hadoop:ro
       - ./flink/lib/flink-sql-connector-kafka-3.4.0-1.20.jar:/opt/flink/lib/flink-sql-connector-kafka-3.4.0-1.20.jar:ro
       - ./flink/lib/iceberg-flink-runtime-1.20-1.10.0.jar:/opt/flink/lib/iceberg-flink-runtime-1.20-1.10.0.jar:ro
       - ./flink/lib/iceberg-aws-bundle-1.10.0.jar:/opt/flink/lib/iceberg-aws-bundle-1.10.0.jar:ro

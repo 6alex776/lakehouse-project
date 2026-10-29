@@ -57,14 +57,18 @@ Alpaca ─→ Kafka ─→ Flink ─→ Iceberg(MinIO)
 - 已实现 1 分钟 OHLC 窗口聚合（事件时间 + 5 秒水位线 + checkpoint）。bounded 回放结果与独立 Python 重算完全一致（AAPL 15:06 窗口：count 12 / volume 792 / O 347.415 / H 347.45 / L 347.38 / C 347.405）；连续模式在 10-28 15:01–15:02（UTC）产出 8 只标的窗口。
 - 故障恢复已验证：重启 TaskManager 后作业从 `chk-4` 恢复（`restored=1`、`failed=0`），同一 job id 保持 RUNNING；恢复后 15:13–15:14（UTC）窗口继续产出。
 - Iceberg 环境就绪：Flink 挂载 `iceberg-flink-runtime-1.20-1.10.0`、`iceberg-aws-bundle-1.10.0` 与 Hadoop client 3.3.6；REST catalog 元数据持久化到命名卷 `rest_catalog`；已建 `lake.ods/dwd/dws/ads` 四个命名空间。
-- 跨引擎验证通过：Flink 写入 `lake.ods.smoke_events`（job FINISHED），Spark 通过 `lake`（REST catalog）读到写入的两行；旧 `demo.ods.ods_stock_daily` 仍可读。
-- PostgreSQL 已创建 `lakehouse_demo` 库，`ads_market_daily_summary` 表结构与 80 行数据已从旧库迁移并核对一致。
+- 跨引擎验证通过：Flink 写入 Iceberg 后，Spark 通过 `lake`（REST catalog）可读；旧 `demo`（hadoop catalog）表仍可读。
+- Kafka → Flink → Iceberg 落湖已打通：作业 `kafka-dwd-bars-1m-iceberg` 连续写入 `lake.dwd.stock_bars_1m`，行数随行情增长（341 → 363），Spark 可查最新窗口。
+- checkpoint 已落 MinIO：`s3://warehouse/flink-checkpoints/<jobid>/chk-N`；重启 TaskManager 后从 `chk-3` 恢复（`restored=1`、`failed=0`），作业保持 RUNNING 并继续写入。
+- DWS/ADS 批处理已完成：`lake.dws.stock_daily` 共 34 行（3 个交易日 × 标的）；ADS 汇总写入 PostgreSQL `ads_market_daily_summary`（10-29：12 只、4 涨 8 跌、平均 -1.16%）。原 80 行历史数据保留在 `ads_market_daily_summary_legacy`。
+- 指标计算已完成：历史日线（2010-01-04 至 2026-10-22，7 只个股共 28,868 行）已入湖 `lake.ods.stock_daily_hist`，与实时日线合并后写入 PG `ads_stock_daily_indicators`（28,902 行 / 12 标的）。AAPL 2026-10-29：MA5 346.917、MA20 340.248、RSI14 67.94、MACD 4.4725、20 日波动率 13.06%、最大回撤 -3.15%、Sharpe 5.81。
 - PostgreSQL 已并入 compose，数据存放在命名卷 `lakehouse-project_pg_data`；容器重建后验证数据仍完整。
 
 ### 3.2 未验证 / 待完成
 
+- **ETF 缺历史日线**：`stock_long.csv` 只覆盖 S&P 个股，SPY/QQQ/DIA/IWM/ONEQ 仅有 3 天实时数据，MA5/RSI 等长周期指标为空；需要接 Alpaca 历史行情回填。
 - **断线重连待实测**：采集脚本已加入指数退避重连（5s → 60s），尚未在真实断线场景下验证。
-- **写入 Iceberg 的作业尚未接通**：catalog 与跨引擎读写已就绪，阶段 3 的 OHLC 作业目前仍输出到控制台。
+- **ODS 原始事件写入未接**：`lake.ods.stock_events` 结构已就绪，写入作业尚未接；DWS/ADS 批处理目前需手动触发，定时调度未做。
 - Doris 未部署（按方案 B 延后，不阻塞主线）。
 - 消息 Schema 尚未统一：Kafka 中同时存在简化测试消息和采集程序的包装消息（见第 5 节）。
 - 后端仅是骨架：`/api/market/trend` 走 MyBatis-Plus 查询 PostgreSQL 的 `lakehouse_demo` 库；`shell.md` 中的 DWD/DWS 表与 CSV 导出流程**未复验**。
@@ -90,6 +94,8 @@ lakehouse-project/
 │  └─ alpaca/
 │     ├─ alpaca_to_kafka.py    # Alpaca → Kafka 采集脚本（支持 test / real）
 │     └─ test_real_market.py   # 只打印行情、不写 Kafka 的调试脚本
+├─ load_ads_to_postgres.py     # ADS CSV -> PostgreSQL（psycopg2）
+├─ compute_indicators.py       # 日线 CSV -> 技术指标 -> PostgreSQL
 ├─ flink/lib/                  # Kafka / Iceberg / AWS / Hadoop 依赖 JAR（不入库）
 ├─ flink/checkpoints/          # Flink checkpoint 运行时数据（不入库）
 ├─ jobs/                       # Flink SQL 作业与 catalog 初始化脚本
@@ -180,6 +186,24 @@ docker logs -f --tail 100 flink-taskmanager
 # Spark：demo=旧 hadoop catalog，lake=新 REST catalog（Flink 写入的表）
 docker exec spark-iceberg spark-sql -e "SHOW TABLES IN demo.ods; SHOW TABLES IN lake.ods;"
 
+# 提交落湖作业（Kafka 成交 -> 1 分钟 OHLC -> Iceberg DWD）
+docker cp E:\lakehouse-project\jobs\dwd_bars_1m.sql flink-jobmanager:/tmp/dwd_bars_1m.sql
+docker exec flink-jobmanager /opt/flink/bin/sql-client.sh -f /tmp/dwd_bars_1m.sql
+
+# Spark 批处理：生成 DWS 日线并导出 ADS CSV 到 data/staging
+docker cp E:\lakehouse-project\jobs\spark_dws_ads.sql spark-iceberg:/tmp/spark_dws_ads.sql
+docker exec spark-iceberg spark-sql -f /tmp/spark_dws_ads.sql
+
+# ADS CSV -> PostgreSQL
+C:\Users\29390\anaconda3\python.exe E:\lakehouse-project\load_ads_to_postgres.py
+
+# 历史日线入湖并导出指标输入（批处理）
+docker cp E:\lakehouse-project\jobs\spark_indicators_input.sql spark-iceberg:/tmp/spark_indicators_input.sql
+docker exec spark-iceberg spark-sql -f /tmp/spark_indicators_input.sql
+
+# 计算技术指标并写入 PostgreSQL
+C:\Users\29390\anaconda3\python.exe E:\lakehouse-project\compute_indicators.py
+
 # 采集脚本（先在当前终端设置环境变量）
 $env:APCA_API_KEY_ID="<your key>"
 $env:APCA_API_SECRET_KEY="<your secret>"
@@ -204,8 +228,8 @@ mvn spring-boot:run
 | 1 | 采集侧改造 | `REAL_SYMBOLS` 扩到 12 只（含 SPY/QQQ/ONEQ/DIA/IWM）；去掉 quotes；按 symbol 发 key | ✅ 已通过：真实行情入 Kafka，同标的分区固定 |
 | 2 | Flink 打通消费 | 挂载 `flink-sql-connector-kafka-3.4.0-1.20.jar`；`jobs/kafka_console_test.sql`（raw → print） | ✅ 已提交并 RUNNING（print 输出待日志确认） |
 | 3 | 实时计算 | 解析清洗、事件时间 + 水位线、1 分钟 OHLC、checkpoint | ✅ 全部通过：聚合正确、连续输出、chk-4 故障恢复、恢复后继续产出 |
-| 4 | 落湖与按需批处理 | Flink → Iceberg（ODS/DWD/DWS）；Spark 按需回填、重算、回测 | 环境就绪 ✅（catalog + 跨引擎读写）；写入作业待接 |
-| 5 | 指标计算与 ADS | 涨跌幅、MA5/20、RSI、MACD、波动率、最大回撤、Sharpe 落 PostgreSQL | 抽样与手工公式核对一致 |
+| 4 | 落湖与按需批处理 | Flink → Iceberg（ODS/DWD/DWS）；Spark 按需回填、重算、回测 | ✅ 已完成 DWD/DWS/ADS + S3 checkpoint + Spark 读取；ODS 写入与定时调度待做 |
+| 5 | 指标计算与 ADS | 涨跌幅、MA5/20、RSI、MACD、波动率、最大回撤、Sharpe 落 PostgreSQL | ✅ 已完成（历史入湖 + 指标落 PG）；ETF 历史回填待做 |
 | 6 | 后端 API | 自选列表、趋势（最多 4 个 symbol）、指标、AI 分析接口 | `curl` 返回稳定 JSON；超过 4 个 symbol 明确报错 |
 | 7 | 前端 | Vue + ECharts：watchlist 切换、4 条曲线对比、指标卡片 | 切换标的图表正确刷新；无控制台报错 |
 | 8 | 本地 AI | FastAPI + Ollama，只读 ADS 指标，输出中文解读 | 同输入结果可复现；数字与 ADS 表完全一致 |
@@ -213,7 +237,7 @@ mvn spring-boot:run
 
 **最小可交付版本**（时间紧时保底）：阶段 1 → 2 → 3（仅用 `bars`）→ 4 → 5 → 6 → 7 → 8 的最小版；阶段 9 全部作为“扩展设计”写入论文。
 
-**当前进度**：基础设施与测试采集已验证；阶段 0 已完成后端端口改 8082、PostgreSQL 新库 `lakehouse_demo` 建库与数据迁移、PostgreSQL 并入 compose 并迁移到命名卷，git 初始化与凭据治理仍未做；阶段 1 脚本改造未做，阶段 2 起均未开始。
+**当前进度**：阶段 0–5 已完成（阶段 5 的 ETF 历史回填待补）；阶段 6 后端 API、7 前端、8 AI 未开始。
 
 ## 10. 操作约定
 
