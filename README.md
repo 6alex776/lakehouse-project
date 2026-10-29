@@ -62,6 +62,8 @@ Alpaca ─→ Kafka ─→ Flink ─→ Iceberg(MinIO)
 - checkpoint 已落 MinIO：`s3://warehouse/flink-checkpoints/<jobid>/chk-N`；重启 TaskManager 后从 `chk-3` 恢复（`restored=1`、`failed=0`），作业保持 RUNNING 并继续写入。
 - DWS/ADS 批处理已完成：`lake.dws.stock_daily` 共 34 行（3 个交易日 × 标的）；ADS 汇总写入 PostgreSQL `ads_market_daily_summary`（10-29：12 只、4 涨 8 跌、平均 -1.16%）。原 80 行历史数据保留在 `ads_market_daily_summary_legacy`。
 - 指标计算已完成：历史日线（2010-01-04 至 2026-10-22，7 只个股共 28,868 行）已入湖 `lake.ods.stock_daily_hist`，与实时日线合并后写入 PG `ads_stock_daily_indicators`（28,902 行 / 12 标的）。AAPL 2026-10-29：MA5 346.917、MA20 340.248、RSI14 67.94、MACD 4.4725、20 日波动率 13.06%、最大回撤 -3.15%、Sharpe 5.81。
+- 后端 API 已实现并验证：`/api/market/list`、`/summary`、`/trend?symbols=`、`/indicators/{symbol}`；超过 4 个标的返回 400。代码按 **controller / service / entity / mapper** 四层组织：Controller 只做参数校验，Service 负责数据组装，Mapper 用 MyBatis-Plus 注解 SQL（`DISTINCT ON`、窗口函数），JSON 字段统一 snake_case。服务运行在 8082，需用 JDK 17。
+- 前端已完成：`frontend/`（Vue 3 + Vite + ECharts），12 标的自选列表、最多 4 条价格曲线对比、9 项指标卡、市场涨跌堆叠图；`/api` 代理到 8082。浏览器实测无控制台报错，生产构建通过。
 - PostgreSQL 已并入 compose，数据存放在命名卷 `lakehouse-project_pg_data`；容器重建后验证数据仍完整。
 
 ### 3.2 未验证 / 待完成
@@ -71,7 +73,7 @@ Alpaca ─→ Kafka ─→ Flink ─→ Iceberg(MinIO)
 - **ODS 原始事件写入未接**：`lake.ods.stock_events` 结构已就绪，写入作业尚未接；DWS/ADS 批处理目前需手动触发，定时调度未做。
 - Doris 未部署（按方案 B 延后，不阻塞主线）。
 - 消息 Schema 尚未统一：Kafka 中同时存在简化测试消息和采集程序的包装消息（见第 5 节）。
-- 后端仅是骨架：`/api/market/trend` 走 MyBatis-Plus 查询 PostgreSQL 的 `lakehouse_demo` 库；`shell.md` 中的 DWD/DWS 表与 CSV 导出流程**未复验**。
+- **旧静态页仍在后端**：`backend/.../static/index.html` 仍指向 8081 的旧接口，已被 `frontend/` 取代；把构建产物并入 Spring Boot static 的单端口部署未做。
 
 ### 3.3 已知问题
 
@@ -103,8 +105,8 @@ lakehouse-project/
 ├─ data/staging/               # 原始 CSV 与 Spark 导出结果（体积大，不入库）
 ├─ data/backup/                # 数据库 pg_dump 备份（不入库）
 ├─ warehouse/                  # Iceberg 本地目录（当前为空，数据在 MinIO）
-├─ backend/backend/            # Spring Boot 骨架（Maven，含静态 index.html）
-├─ frontend/                   # 计划：Vue + ECharts 前端
+├─ backend/backend/            # Spring Boot + MyBatis-Plus API
+├─ frontend/                   # Vue 3 + ECharts 看板（Vite，端口 5173）
 └─ ai-service/                 # 计划：FastAPI + Ollama 本地分析服务
 ```
 
@@ -209,9 +211,15 @@ $env:APCA_API_KEY_ID="<your key>"
 $env:APCA_API_SECRET_KEY="<your secret>"
 C:\Users\29390\anaconda3\python.exe E:\lakehouse-project\ingestion\alpaca\alpaca_to_kafka.py
 
-# 本地启动后端（8082，8081 留给 Flink）
+# 本地启动后端（8082，8081 留给 Flink；必须用 JDK 17）
+$env:JAVA_HOME='C:\Users\29390\.jdks\ms-17.0.15'
 cd E:\lakehouse-project\backend\backend
 mvn spring-boot:run
+
+# 前端（开发模式，需后端 8082 已启动）
+cd E:\lakehouse-project\frontend
+npm install
+npm run dev
 ```
 
 ## 8. 环境变量与安全
@@ -230,14 +238,14 @@ mvn spring-boot:run
 | 3 | 实时计算 | 解析清洗、事件时间 + 水位线、1 分钟 OHLC、checkpoint | ✅ 全部通过：聚合正确、连续输出、chk-4 故障恢复、恢复后继续产出 |
 | 4 | 落湖与按需批处理 | Flink → Iceberg（ODS/DWD/DWS）；Spark 按需回填、重算、回测 | ✅ 已完成 DWD/DWS/ADS + S3 checkpoint + Spark 读取；ODS 写入与定时调度待做 |
 | 5 | 指标计算与 ADS | 涨跌幅、MA5/20、RSI、MACD、波动率、最大回撤、Sharpe 落 PostgreSQL | ✅ 已完成（历史入湖 + 指标落 PG）；ETF 历史回填待做 |
-| 6 | 后端 API | 自选列表、趋势（最多 4 个 symbol）、指标、AI 分析接口 | `curl` 返回稳定 JSON；超过 4 个 symbol 明确报错 |
-| 7 | 前端 | Vue + ECharts：watchlist 切换、4 条曲线对比、指标卡片 | 切换标的图表正确刷新；无控制台报错 |
+| 6 | 后端 API | 自选列表、趋势（最多 4 个 symbol）、指标、AI 分析接口 | ✅ 四接口已实现并验证；AI 接口待阶段 8 |
+| 7 | 前端 | Vue + ECharts：watchlist 切换、4 条曲线对比、指标卡片 | ✅ 已完成并浏览器验证；生产构建通过 |
 | 8 | 本地 AI | FastAPI + Ollama，只读 ADS 指标，输出中文解读 | 同输入结果可复现；数字与 ADS 表完全一致 |
 | 9 | 可选扩展 | Doris 接 ADS、akshare 基金数据、SSE 推送、Airflow 调度 | 按论文需要选 1–2 项 |
 
 **最小可交付版本**（时间紧时保底）：阶段 1 → 2 → 3（仅用 `bars`）→ 4 → 5 → 6 → 7 → 8 的最小版；阶段 9 全部作为“扩展设计”写入论文。
 
-**当前进度**：阶段 0–5 已完成（阶段 5 的 ETF 历史回填待补）；阶段 6 后端 API、7 前端、8 AI 未开始。
+**当前进度**：阶段 0–7 已完成；阶段 8 本地 AI 未开始。
 
 ## 10. 操作约定
 

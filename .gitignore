@@ -38,6 +38,11 @@ flink/lib/
 # Flink checkpoint 运行时数据，不入库
 flink/checkpoints/
 
+# ==================== Node / 前端 ====================
+node_modules/
+dist/
+*.tsbuildinfo
+
 # ==================== IDE ====================
 .idea/
 *.iml
